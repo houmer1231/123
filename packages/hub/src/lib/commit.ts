@@ -10,7 +10,7 @@ import type {
 	ApiPreuploadRequest,
 	ApiPreuploadResponse,
 } from "../types/api/api-commit";
-import type { Credentials, RepoDesignation } from "../types/public";
+import type { CredentialsParams, RepoDesignation } from "../types/public";
 import { checkCredentials } from "../utils/checkCredentials";
 import { chunk } from "../utils/chunk";
 import { promisesQueue } from "../utils/promisesQueue";
@@ -18,10 +18,13 @@ import { promisesQueueStreaming } from "../utils/promisesQueueStreaming";
 import { sha256 } from "../utils/sha256";
 import { toRepoId } from "../utils/toRepoId";
 import { WebBlob } from "../utils/WebBlob";
-import { createBlob } from "../utils/createBlob";
 import { eventToGenerator } from "../utils/eventToGenerator";
 import { base64FromBytes } from "../utils/base64FromBytes";
 import { isFrontend } from "../utils/isFrontend";
+import { createBlobs } from "../utils/createBlobs";
+import { uploadShards } from "../utils/uploadShards";
+import { splitAsyncGenerator } from "../utils/splitAsyncGenerator";
+import { SplicedBlob } from "../utils/SplicedBlob";
 
 const CONCURRENT_SHAS = 5;
 const CONCURRENT_LFS_UPLOADS = 5;
@@ -41,6 +44,36 @@ export interface CommitFile {
 	// forceLfs?: boolean
 }
 
+/**
+ * Opitmized when only the beginning or the end of the file is replaced
+ *
+ * todo: handle other cases
+ */
+export interface CommitEditFile {
+	operation: "edit";
+	path: string;
+	/** Later, will be ContentSource. For now simpler to just handle blobs */
+	originalContent: Blob;
+	edits: Array<{
+		/**
+		 * Later, will be ContentSource. For now simpler to just handle blobs
+		 *
+		 * originalContent from [start, end) will be replaced by this
+		 */
+		content: Blob;
+		/**
+		 * The start position of the edit in the original content
+		 */
+		start: number;
+		/**
+		 * The end position of the edit in the original content
+		 *
+		 * originalContent from [start, end) will be replaced by the edit
+		 */
+		end: number;
+	}>;
+}
+
 type CommitBlob = Omit<CommitFile, "content"> & { content: Blob };
 
 // TODO: find a nice way to handle LFS & non-LFS files in an uniform manner, see https://github.com/huggingface/moon-landing/issues/4370
@@ -51,15 +84,14 @@ type CommitBlob = Omit<CommitFile, "content"> & { content: Blob };
 // 	content?:  ContentSource;
 // };
 
-export type CommitOperation = CommitDeletedEntry | CommitFile /* | CommitRenameFile */;
+export type CommitOperation = CommitDeletedEntry | CommitFile | CommitEditFile /* | CommitRenameFile */;
 type CommitBlobOperation = Exclude<CommitOperation, CommitFile> | CommitBlob;
 
-export interface CommitParams {
+export type CommitParams = {
 	title: string;
 	description?: string;
 	repo: RepoDesignation;
 	operations: CommitOperation[];
-	credentials?: Credentials;
 	/** @default "main" */
 	branch?: string;
 	/**
@@ -74,15 +106,23 @@ export interface CommitParams {
 	/**
 	 * Whether to use web workers to compute SHA256 hashes.
 	 *
-	 * We load hash-wasm from a CDN inside the web worker. Not sure how to do otherwise and still have a "clean" bundle.
+	 * @default false
 	 */
 	useWebWorkers?: boolean | { minSize?: number; poolSize?: number };
+	/**
+	 * Maximum depth of folders to upload. Files deeper than this will be ignored
+	 *
+	 * @default 5
+	 */
+	maxFolderDepth?: number;
 	/**
 	 * Custom fetch function to use instead of the default one, for example to use a proxy or edit headers.
 	 */
 	fetch?: typeof fetch;
 	abortSignal?: AbortSignal;
-}
+	// Credentials are optional due to custom fetch functions or cookie auth
+	useXet?: boolean;
+} & Partial<CredentialsParams>;
 
 export interface CommitOutput {
 	pullRequestUrl?: string;
@@ -121,9 +161,28 @@ export type CommitProgressEvent =
  * Can be exposed later to offer fine-tuned progress info
  */
 export async function* commitIter(params: CommitParams): AsyncGenerator<CommitProgressEvent, CommitOutput> {
-	checkCredentials(params.credentials);
+	const accessToken = checkCredentials(params);
 	const repoId = toRepoId(params.repo);
 	yield { event: "phase", phase: "preuploading" };
+
+	let useXet = params.useXet;
+	if (useXet) {
+		const info = await (params.fetch ?? fetch)(
+			`${params.hubUrl ?? HUB_URL}/api/${repoId.type}s/${repoId.name}?expand[]=xetEnabled`,
+			{
+				headers: {
+					...(accessToken && { Authorization: `Bearer ${accessToken}` }),
+				},
+			}
+		);
+
+		if (!info.ok) {
+			throw await createApiError(info);
+		}
+
+		const data = await info.json();
+		useXet = !!data.xetEnabled;
+	}
 
 	const lfsShas = new Map<string, string | null>();
 
@@ -144,27 +203,50 @@ export async function* commitIter(params: CommitParams): AsyncGenerator<CommitPr
 	}
 
 	try {
-		const allOperations = await Promise.all(
-			params.operations.map(async (operation) => {
-				if (operation.operation !== "addOrUpdate") {
-					return operation;
-				}
+		const allOperations = (
+			await Promise.all(
+				params.operations.map(async (operation) => {
+					if (operation.operation === "edit" && !useXet) {
+						throw new Error("Edit operation is not supported when Xet is disabled");
+					}
 
-				if (!(operation.content instanceof URL)) {
-					/** TS trick to enforce `content` to be a `Blob` */
-					return { ...operation, content: operation.content };
-				}
+					if (operation.operation === "edit") {
+						// Convert EditFile operation to a file operation with SplicedBlob
+						const splicedBlob = SplicedBlob.create(
+							operation.originalContent,
+							operation.edits.map((splice) => ({ insert: splice.content, start: splice.start, end: splice.end }))
+						);
+						return {
+							operation: "addOrUpdate" as const,
+							path: operation.path,
+							content: splicedBlob,
+						};
+					}
 
-				const lazyBlob = await createBlob(operation.content, { fetch: params.fetch });
+					if (operation.operation !== "addOrUpdate") {
+						return operation;
+					}
 
-				abortSignal?.throwIfAborted();
+					if (!(operation.content instanceof URL)) {
+						/** TS trick to enforce `content` to be a `Blob` */
+						return { ...operation, content: operation.content };
+					}
 
-				return {
-					...operation,
-					content: lazyBlob,
-				};
-			})
-		);
+					const lazyBlobs = await createBlobs(operation.content, operation.path, {
+						fetch: params.fetch,
+						maxFolderDepth: params.maxFolderDepth,
+					});
+
+					abortSignal?.throwIfAborted();
+
+					return lazyBlobs.map((blob) => ({
+						...operation,
+						content: blob.blob,
+						path: blob.path,
+					}));
+				})
+			)
+		).flat(1);
 
 		const gitAttributes = allOperations.filter(isFileOperation).find((op) => op.path === ".gitattributes")?.content;
 
@@ -189,7 +271,7 @@ export async function* commitIter(params: CommitParams): AsyncGenerator<CommitPr
 				{
 					method: "POST",
 					headers: {
-						...(params.credentials && { Authorization: `Bearer ${params.credentials.accessToken}` }),
+						...(accessToken && { Authorization: `Bearer ${accessToken}` }),
 						"Content-Type": "application/json",
 					},
 					body: JSON.stringify(payload),
@@ -263,7 +345,7 @@ export async function* commitIter(params: CommitParams): AsyncGenerator<CommitPr
 				{
 					method: "POST",
 					headers: {
-						...(params.credentials && { Authorization: `Bearer ${params.credentials.accessToken}` }),
+						...(accessToken && { Authorization: `Bearer ${accessToken}` }),
 						Accept: "application/vnd.git-lfs+json",
 						"Content-Type": "application/vnd.git-lfs+json",
 					},
@@ -281,178 +363,250 @@ export async function* commitIter(params: CommitParams): AsyncGenerator<CommitPr
 
 			const shaToOperation = new Map(operations.map((op, i) => [shas[i], op]));
 
-			yield* eventToGenerator<CommitProgressEvent, void>((yieldCallback, returnCallback, rejectCallback) => {
-				return promisesQueueStreaming(
-					json.objects.map((obj) => async () => {
-						const op = shaToOperation.get(obj.oid);
+			if (useXet) {
+				// First get all the files that are already uploaded out of the way
+				for (const obj of json.objects) {
+					const op = shaToOperation.get(obj.oid);
+					if (!op) {
+						throw new InvalidApiResponseFormatError("Unrequested object ID in response");
+					}
 
-						if (!op) {
-							throw new InvalidApiResponseFormatError("Unrequested object ID in response");
-						}
+					if (obj.error) {
+						const errorMessage = `Error while doing LFS batch call for ${operations[shas.indexOf(obj.oid)].path}: ${
+							obj.error.message
+						}${batchRequestId ? ` - Request ID: ${batchRequestId}` : ""}`;
+						throw new HubApiError(res.url, obj.error.code, batchRequestId, errorMessage);
+					}
 
-						abortSignal?.throwIfAborted();
-
-						if (obj.error) {
-							const errorMessage = `Error while doing LFS batch call for ${operations[shas.indexOf(obj.oid)].path}: ${
-								obj.error.message
-							}${batchRequestId ? ` - Request ID: ${batchRequestId}` : ""}`;
-							throw new HubApiError(res.url, obj.error.code, batchRequestId, errorMessage);
-						}
-						if (!obj.actions?.upload) {
-							// Already uploaded
-							yieldCallback({
-								event: "fileProgress",
-								path: op.path,
-								progress: 1,
-								state: "uploading",
-							});
-							return;
-						}
-						yieldCallback({
+					if (!obj.actions?.upload) {
+						// Already uploaded
+						yield {
 							event: "fileProgress",
 							path: op.path,
-							progress: 0,
+							progress: 1,
 							state: "uploading",
-						});
-						const content = op.content;
-						const header = obj.actions.upload.header;
-						if (header?.chunk_size) {
-							const chunkSize = parseInt(header.chunk_size);
+						};
+					}
+				}
+				const source = (async function* () {
+					for (const obj of json.objects) {
+						const op = shaToOperation.get(obj.oid);
+						if (!op || !obj.actions?.upload) {
+							continue;
+						}
+						abortSignal?.throwIfAborted();
 
-							// multipart upload
-							// parts are in upload.header['00001'] to upload.header['99999']
-
-							const completionUrl = obj.actions.upload.href;
-							const parts = Object.keys(header).filter((key) => /^[0-9]+$/.test(key));
-
-							if (parts.length !== Math.ceil(content.size / chunkSize)) {
-								throw new Error("Invalid server response to upload large LFS file, wrong number of parts");
-							}
-
-							const completeReq: ApiLfsCompleteMultipartRequest = {
-								oid: obj.oid,
-								parts: parts.map((part) => ({
-									partNumber: +part,
-									etag: "",
-								})),
-							};
-
-							// Defined here so that it's not redefined at each iteration (and the caller can tell it's for the same file)
-							const progressCallback = (progress: number) =>
-								yieldCallback({ event: "fileProgress", path: op.path, progress, state: "uploading" });
-
-							await promisesQueueStreaming(
-								parts.map((part) => async () => {
-									abortSignal?.throwIfAborted();
-
-									const index = parseInt(part) - 1;
-									const slice = content.slice(index * chunkSize, (index + 1) * chunkSize);
-
-									const res = await (params.fetch ?? fetch)(header[part], {
-										method: "PUT",
-										/** Unfortunately, browsers don't support our inherited version of Blob in fetch calls */
-										body: slice instanceof WebBlob && isFrontend ? await slice.arrayBuffer() : slice,
-										signal: abortSignal,
-										...({
-											progressHint: {
-												path: op.path,
-												part: index,
-												numParts: parts.length,
-												progressCallback,
-											},
-											// eslint-disable-next-line @typescript-eslint/no-explicit-any
-										} as any),
+						yield { content: op.content, path: op.path, sha256: obj.oid };
+					}
+				})();
+				const sources = splitAsyncGenerator(source, 5);
+				yield* eventToGenerator((yieldCallback, returnCallback, rejectCallback) =>
+					Promise.all(
+						sources.map(async function (source) {
+							for await (const event of uploadShards(source, {
+								fetch: params.fetch,
+								accessToken,
+								hubUrl: params.hubUrl ?? HUB_URL,
+								repo: repoId,
+								// todo: maybe leave empty if PR?
+								rev: params.branch ?? "main",
+								isPullRequest: params.isPullRequest,
+								yieldCallback: (event) => yieldCallback({ ...event, state: "uploading" }),
+							})) {
+								if (event.event === "file") {
+									yieldCallback({
+										event: "fileProgress" as const,
+										path: event.path,
+										progress: 1,
+										state: "uploading" as const,
 									});
+								} else if (event.event === "fileProgress") {
+									yieldCallback({
+										event: "fileProgress" as const,
+										path: event.path,
+										progress: event.progress,
+										state: "uploading" as const,
+									});
+								}
+							}
+						})
+					).then(() => returnCallback(undefined), rejectCallback)
+				);
+			} else {
+				yield* eventToGenerator<CommitProgressEvent, void>((yieldCallback, returnCallback, rejectCallback) => {
+					return promisesQueueStreaming(
+						json.objects.map((obj) => async () => {
+							const op = shaToOperation.get(obj.oid);
 
-									if (!res.ok) {
-										throw await createApiError(res, {
-											requestId: batchRequestId,
-											message: `Error while uploading part ${part} of ${
-												operations[shas.indexOf(obj.oid)].path
-											} to LFS storage`,
-										});
-									}
-
-									const eTag = res.headers.get("ETag");
-
-									if (!eTag) {
-										throw new Error("Cannot get ETag of part during multipart upload");
-									}
-
-									completeReq.parts[Number(part) - 1].etag = eTag;
-								}),
-								MULTIPART_PARALLEL_UPLOAD
-							);
+							if (!op) {
+								throw new InvalidApiResponseFormatError("Unrequested object ID in response");
+							}
 
 							abortSignal?.throwIfAborted();
 
-							const res = await (params.fetch ?? fetch)(completionUrl, {
-								method: "POST",
-								body: JSON.stringify(completeReq),
-								headers: {
-									Accept: "application/vnd.git-lfs+json",
-									"Content-Type": "application/vnd.git-lfs+json",
-								},
-								signal: abortSignal,
-							});
-
-							if (!res.ok) {
-								throw await createApiError(res, {
-									requestId: batchRequestId,
-									message: `Error completing multipart upload of ${
-										operations[shas.indexOf(obj.oid)].path
-									} to LFS storage`,
-								});
+							if (obj.error) {
+								const errorMessage = `Error while doing LFS batch call for ${operations[shas.indexOf(obj.oid)].path}: ${
+									obj.error.message
+								}${batchRequestId ? ` - Request ID: ${batchRequestId}` : ""}`;
+								throw new HubApiError(res.url, obj.error.code, batchRequestId, errorMessage);
 							}
-
+							if (!obj.actions?.upload) {
+								// Already uploaded
+								yieldCallback({
+									event: "fileProgress",
+									path: op.path,
+									progress: 1,
+									state: "uploading",
+								});
+								return;
+							}
 							yieldCallback({
 								event: "fileProgress",
 								path: op.path,
-								progress: 1,
+								progress: 0,
 								state: "uploading",
 							});
-						} else {
-							const res = await (params.fetch ?? fetch)(obj.actions.upload.href, {
-								method: "PUT",
-								headers: {
-									...(batchRequestId ? { "X-Request-Id": batchRequestId } : undefined),
-								},
-								/** Unfortunately, browsers don't support our inherited version of Blob in fetch calls */
-								body: content instanceof WebBlob && isFrontend ? await content.arrayBuffer() : content,
-								signal: abortSignal,
-								...({
-									progressHint: {
-										path: op.path,
-										progressCallback: (progress: number) =>
-											yieldCallback({
-												event: "fileProgress",
-												path: op.path,
-												progress,
-												state: "uploading",
-											}),
+							const content = op.content;
+
+							const header = obj.actions.upload.header;
+							if (header?.chunk_size) {
+								const chunkSize = parseInt(header.chunk_size);
+
+								// multipart upload
+								// parts are in upload.header['00001'] to upload.header['99999']
+
+								const completionUrl = obj.actions.upload.href;
+								const parts = Object.keys(header).filter((key) => /^[0-9]+$/.test(key));
+
+								if (parts.length !== Math.ceil(content.size / chunkSize)) {
+									throw new Error("Invalid server response to upload large LFS file, wrong number of parts");
+								}
+
+								const completeReq: ApiLfsCompleteMultipartRequest = {
+									oid: obj.oid,
+									parts: parts.map((part) => ({
+										partNumber: +part,
+										etag: "",
+									})),
+								};
+
+								// Defined here so that it's not redefined at each iteration (and the caller can tell it's for the same file)
+								const progressCallback = (progress: number) =>
+									yieldCallback({ event: "fileProgress", path: op.path, progress, state: "uploading" });
+
+								await promisesQueueStreaming(
+									parts.map((part) => async () => {
+										abortSignal?.throwIfAborted();
+
+										const index = parseInt(part) - 1;
+										const slice = content.slice(index * chunkSize, (index + 1) * chunkSize);
+
+										const res = await (params.fetch ?? fetch)(header[part], {
+											method: "PUT",
+											/** Unfortunately, browsers don't support our inherited version of Blob in fetch calls */
+											body: slice instanceof WebBlob && isFrontend ? await slice.arrayBuffer() : slice,
+											signal: abortSignal,
+											...({
+												progressHint: {
+													path: op.path,
+													part: index,
+													numParts: parts.length,
+													progressCallback,
+												},
+												// eslint-disable-next-line @typescript-eslint/no-explicit-any
+											} as any),
+										});
+
+										if (!res.ok) {
+											throw await createApiError(res, {
+												requestId: batchRequestId,
+												message: `Error while uploading part ${part} of ${
+													operations[shas.indexOf(obj.oid)].path
+												} to LFS storage`,
+											});
+										}
+
+										const eTag = res.headers.get("ETag");
+
+										if (!eTag) {
+											throw new Error("Cannot get ETag of part during multipart upload");
+										}
+
+										completeReq.parts[Number(part) - 1].etag = eTag;
+									}),
+									MULTIPART_PARALLEL_UPLOAD
+								);
+
+								abortSignal?.throwIfAborted();
+
+								const res = await (params.fetch ?? fetch)(completionUrl, {
+									method: "POST",
+									body: JSON.stringify(completeReq),
+									headers: {
+										Accept: "application/vnd.git-lfs+json",
+										"Content-Type": "application/vnd.git-lfs+json",
 									},
-									// eslint-disable-next-line @typescript-eslint/no-explicit-any
-								} as any),
-							});
+									signal: abortSignal,
+								});
 
-							if (!res.ok) {
-								throw await createApiError(res, {
-									requestId: batchRequestId,
-									message: `Error while uploading ${operations[shas.indexOf(obj.oid)].path} to LFS storage`,
+								if (!res.ok) {
+									throw await createApiError(res, {
+										requestId: batchRequestId,
+										message: `Error completing multipart upload of ${
+											operations[shas.indexOf(obj.oid)].path
+										} to LFS storage`,
+									});
+								}
+
+								yieldCallback({
+									event: "fileProgress",
+									path: op.path,
+									progress: 1,
+									state: "uploading",
+								});
+							} else {
+								const res = await (params.fetch ?? fetch)(obj.actions.upload.href, {
+									method: "PUT",
+									headers: {
+										...(batchRequestId ? { "X-Request-Id": batchRequestId } : undefined),
+									},
+									/** Unfortunately, browsers don't support our inherited version of Blob in fetch calls */
+									body: content instanceof WebBlob && isFrontend ? await content.arrayBuffer() : content,
+									signal: abortSignal,
+									...({
+										progressHint: {
+											path: op.path,
+											progressCallback: (progress: number) =>
+												yieldCallback({
+													event: "fileProgress",
+													path: op.path,
+													progress,
+													state: "uploading",
+												}),
+										},
+										// eslint-disable-next-line @typescript-eslint/no-explicit-any
+									} as any),
+								});
+
+								if (!res.ok) {
+									throw await createApiError(res, {
+										requestId: batchRequestId,
+										message: `Error while uploading ${operations[shas.indexOf(obj.oid)].path} to LFS storage`,
+									});
+								}
+
+								yieldCallback({
+									event: "fileProgress",
+									path: op.path,
+									progress: 1,
+									state: "uploading",
 								});
 							}
-
-							yieldCallback({
-								event: "fileProgress",
-								path: op.path,
-								progress: 1,
-								state: "uploading",
-							});
-						}
-					}),
-					CONCURRENT_LFS_UPLOADS
-				).then(returnCallback, rejectCallback);
-			});
+						}),
+						CONCURRENT_LFS_UPLOADS
+					).then(returnCallback, rejectCallback);
+				});
+			}
 		}
 
 		abortSignal?.throwIfAborted();
@@ -468,7 +622,7 @@ export async function* commitIter(params: CommitParams): AsyncGenerator<CommitPr
 					{
 						method: "POST",
 						headers: {
-							...(params.credentials && { Authorization: `Bearer ${params.credentials.accessToken}` }),
+							...(accessToken && { Authorization: `Bearer ${accessToken}` }),
 							"Content-Type": "application/x-ndjson",
 						},
 						body: [
@@ -590,6 +744,13 @@ async function convertOperationToNdJson(operation: CommitBlobOperation): Promise
 					path: operation.path,
 				},
 			};
+		}
+		case "edit": {
+			// Note: By the time we get here, splice operations should have been converted to addOrUpdate operations with SplicedBlob
+			// But we handle this case for completeness
+			throw new Error(
+				"Edit operations should be converted to addOrUpdate operations before reaching convertOperationToNdJson"
+			);
 		}
 		default:
 			throw new TypeError("Unknown operation: " + (operation as { operation: string }).operation);
